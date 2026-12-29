@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import copy
 import time
 import asyncio
 import shutil
@@ -30,7 +31,29 @@ from config import (
 # Background speedtest job state (single run at a time; polled by the panel).
 _SPEEDTEST_STATE = {"running": False, "results": None, "error": None}
 # Background extractor-test job state (single run at a time; polled by the panel).
-_EXTRACTOR_TEST_STATE = {"running": False, "results": None, "skipped": None, "error": None}
+_EXTRACTOR_TEST_STATE = {"running": False, "results": None, "skipped": None, "error": None, "target": None}
+
+# Admin "Reset to default" sections -> config keys restored from DEFAULT_CONFIG.
+_CONFIG_RESET_SECTIONS = {
+    "warp_off": ("warp_off_extractors",),
+}
+
+# Site aliases exposed in UI/single-extractor test; canonical comes from the registry.
+_UI_EXTRACTOR_ALIASES = (
+    "ntv", "bintv", "sportontv", "reedstreams", "gurux",
+    "pitsport", "guidetv", "live24", "realembeds",
+    "tvatlas", "globalfreetv", "byse",
+)
+
+
+def _get_extractor_aliases() -> dict[str, str]:
+    from extractors.registry_resolver import _HOST_INDEX
+    aliases = {}
+    for alias in _UI_EXTRACTOR_ALIASES:
+        entry = _HOST_INDEX.get(alias)
+        if entry is not None and entry.name and entry.name != alias:
+            aliases[alias] = entry.name
+    return aliases
 
 
 def _proxy_route_key(proxy_url: str):
@@ -65,6 +88,217 @@ def _safe_next_path(request, default="/admin") -> str:
         return next_path
     return default
 
+
+# End-to-end extractor test probe: go through the real local endpoint so
+# extraction, routing (WARP/proxy/transport) and playback match a player.
+_PROBE_PEEK_BYTES = 8192
+_PROBE_STREAM_PREFIX_BYTES = 131072
+_PROBE_SEGMENT_PREFIX_BYTES = 4096
+_PROBE_PLAYLIST_MAX_BYTES = 1024 * 1024
+_PROBE_ERROR_BODY_BYTES = 256
+
+
+def _probe_result(ok: bool, stage: str, error: str = "", destination_url: str = "") -> dict:
+    return {
+        "ok": ok,
+        "stage": stage,
+        "error": error[:300],
+        "destination_url": destination_url,
+    }
+
+
+def _probe_failed(stage: str, message: str, destination_url: str = "") -> dict:
+    return _probe_result(False, stage, f"Playback failed: {message}", destination_url)
+
+
+def _probe_http_failed(stage: str, status: int, body: bytes = b"", destination_url: str = "") -> dict:
+    message = f"{stage} HTTP {status}"
+    body_text = " ".join(body.decode("utf-8", errors="replace").split())[:120]
+    if body_text:
+        message += f": {body_text}"
+    return _probe_failed(stage, message, destination_url)
+
+
+def _probe_stage_for_path(path: str) -> str:
+    if "manifest" in path:
+        return "manifest"
+    if "segment" in path:
+        return "segment"
+    return "playback"
+
+
+def _proxy_destination_from_url(raw_url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(raw_url)
+        if not parts.path.startswith("/proxy/"):
+            return ""
+        values = urllib.parse.parse_qs(parts.query).get("d") or []
+        return values[0] if values else ""
+    except Exception:
+        return ""
+
+
+async def _read_probe_bytes(resp, limit: int, initial: bytes = b"") -> bytes:
+    data = bytearray(initial)
+    while len(data) < limit:
+        chunk = await resp.content.read(min(limit - len(data), 65536))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _first_playlist_uri(text: str) -> str:
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line
+    return ""
+
+
+async def _probe_extractor_playback(host: str, url: str) -> dict:
+    """Test one extractor through the local EasyProxy endpoint.
+
+    Extraction, route selection, manifest rewriting and the first segment all
+    go through the same HTTP path a real player uses.
+    """
+    params = {}
+    if host:
+        params["host"] = host
+    params["d"] = url
+    params["redirect_stream"] = "true"
+    api_password = getattr(_config, "API_PASSWORD", None)
+    if api_password:
+        params["api_password"] = api_password
+    probe_url = (
+        f"http://127.0.0.1:{_config.PORT}/extractor/video?"
+        f"{urllib.parse.urlencode(params)}"
+    )
+    test_headers = {"X-EasyProxy-Test": "1"}
+    timeout = ClientTimeout(total=180, connect=10, sock_read=60)
+    stage = "extract"
+    destination_url = ""
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.get(
+                probe_url, headers=test_headers, allow_redirects=True
+            ) as resp:
+                final_url = str(resp.url)
+                path = urllib.parse.urlsplit(final_url).path
+                if path.startswith("/proxy/"):
+                    destination_url = _proxy_destination_from_url(final_url)
+                    stage = _probe_stage_for_path(path)
+                if resp.status not in (200, 206):
+                    body = await _read_probe_bytes(resp, _PROBE_ERROR_BODY_BYTES)
+                    return _probe_http_failed(stage, resp.status, body, destination_url)
+
+                content_type = (
+                    resp.headers.get("Content-Type")
+                    or resp.headers.get("content-type")
+                    or ""
+                ).lower()
+                prefix = await _read_probe_bytes(resp, _PROBE_PEEK_BYTES)
+                text_prefix = prefix.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n")
+
+                if text_prefix.startswith("#EXTM3U") or "mpegurl" in content_type:
+                    stage = "manifest"
+                    manifest = await _read_probe_bytes(
+                        resp, _PROBE_PLAYLIST_MAX_BYTES, prefix
+                    )
+                    manifest_text = (
+                        manifest.decode("utf-8", errors="replace")
+                        .lstrip("\ufeff \t\r\n")
+                    )
+                    if not manifest_text:
+                        return _probe_failed("manifest", "empty manifest", destination_url)
+                    if not manifest_text.startswith("#EXTM3U"):
+                        return _probe_failed("manifest", "invalid manifest", destination_url)
+
+                    if "#EXT-X-STREAM-INF" in manifest_text:
+                        variant_uri = _first_playlist_uri(manifest_text)
+                        if not variant_uri:
+                            return _probe_failed(
+                                "manifest", "manifest has no variant", destination_url
+                            )
+                        variant_url = urllib.parse.urljoin(final_url, variant_uri)
+                        stage = "variant"
+                        async with session.get(
+                            variant_url, headers=test_headers, allow_redirects=True
+                        ) as vresp:
+                            if vresp.status not in (200, 206):
+                                body = await _read_probe_bytes(
+                                    vresp, _PROBE_ERROR_BODY_BYTES
+                                )
+                                return _probe_http_failed(
+                                    "variant", vresp.status, body, destination_url
+                                )
+                            variant = await _read_probe_bytes(
+                                vresp, _PROBE_PLAYLIST_MAX_BYTES
+                            )
+                            variant_text = (
+                                variant.decode("utf-8", errors="replace")
+                                .lstrip("\ufeff \t\r\n")
+                            )
+                            if not variant_text.startswith("#EXTM3U"):
+                                message = (
+                                    "empty variant" if not variant_text
+                                    else "invalid variant manifest"
+                                )
+                                return _probe_failed("variant", message, destination_url)
+                            variant_base = str(vresp.url)
+                        segment_uri = _first_playlist_uri(variant_text)
+                        if not segment_uri:
+                            return _probe_failed("segment", "empty segment", destination_url)
+                        segment_url = urllib.parse.urljoin(variant_base, segment_uri)
+                    else:
+                        segment_uri = _first_playlist_uri(manifest_text)
+                        if not segment_uri:
+                            return _probe_failed("segment", "empty segment", destination_url)
+                        segment_url = urllib.parse.urljoin(final_url, segment_uri)
+
+                    stage = "segment"
+                    segment_headers = dict(test_headers)
+                    segment_headers["Range"] = "bytes=0-4095"
+                    async with session.get(
+                        segment_url, headers=segment_headers, allow_redirects=True
+                    ) as sresp:
+                        if sresp.status not in (200, 206):
+                            body = await _read_probe_bytes(
+                                sresp, _PROBE_ERROR_BODY_BYTES
+                            )
+                            return _probe_http_failed(
+                                "segment", sresp.status, body, destination_url
+                            )
+                        segment = await _read_probe_bytes(
+                            sresp, _PROBE_SEGMENT_PREFIX_BYTES
+                        )
+                        if not segment:
+                            return _probe_failed("segment", "empty segment", destination_url)
+                    return _probe_result(True, "segment", "", destination_url)
+
+                if "dash+xml" in content_type or "<mpd" in text_prefix.lower():
+                    return _probe_result(True, "manifest", "", destination_url)
+
+                stage = "playback"
+                stream_prefix = await _read_probe_bytes(
+                    resp, _PROBE_STREAM_PREFIX_BYTES, prefix
+                )
+                if not stream_prefix:
+                    return _probe_failed("playback", "empty stream", destination_url)
+                if (
+                    content_type.startswith("text/")
+                    or "html" in content_type
+                    or "json" in content_type
+                    or text_prefix.startswith(("{", "<!doctype html", "<html"))
+                ):
+                    return _probe_failed("playback", "non-media response", destination_url)
+                return _probe_result(True, "playback", "", destination_url)
+    except asyncio.TimeoutError:
+        return _probe_failed(stage, f"{stage} timeout", destination_url)
+    except Exception as exc:
+        return _probe_failed(
+            stage, f"{stage} {type(exc).__name__}: {exc}", destination_url
+        )
 
 
 class HLSProxyPagesMixin:
@@ -672,6 +906,7 @@ class HLSProxyPagesMixin:
         config["warp_status"] = await self.get_warp_status()
         config["warp_ip"] = getattr(self, '_warp_ip', '')
         config["available_extractors"] = self._get_available_extractors()
+        config["extractor_aliases"] = self._get_extractor_aliases()
         config["system_stats"] = get_system_stats()
         config["active_streams"] = _shared.get_active_streams()
         from services.proxy_extractor import extractor_activity
@@ -689,6 +924,9 @@ class HLSProxyPagesMixin:
                     short = attr_name[:-len(suffix)].lower()
                     names.append(short)
         return sorted(names)
+
+    def _get_extractor_aliases(self):
+        return _get_extractor_aliases()
 
     @admin_guard
     async def handle_admin_api_update(self, request):
@@ -724,6 +962,34 @@ class HLSProxyPagesMixin:
                 logger.info("Extractor cache cleared due to config change")
 
         return web.json_response({"status": "ok", "updated": list(updates.keys())})
+
+    @admin_guard
+    async def handle_admin_api_config_reset(self, request):
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        section = data.get("section")
+        keys = _CONFIG_RESET_SECTIONS.get(section) if isinstance(section, str) else None
+        if not keys:
+            return web.json_response({"error": f"Unknown section: {section}"}, status=400)
+
+        updates = {
+            key: copy.deepcopy(config_store.DEFAULT_CONFIG[key])
+            for key in keys
+        }
+        config_store.update(updates)
+        reload_config()
+        clear_proxy_affinity()
+        self._invalidate_extractors()
+        logger.info("Extractor cache cleared due to config reset (%s)", section)
+        return web.json_response({
+            "status": "ok",
+            "section": section,
+            "updated": list(updates.keys()),
+        })
 
     @admin_guard
     async def handle_admin_api_warp_toggle(self, request):
@@ -912,22 +1178,51 @@ class HLSProxyPagesMixin:
 
     @admin_guard
     async def handle_admin_api_test_extractors(self, request):
-        """Start the extractor test as a background job (a full run takes minutes)."""
+        """Start the extractor test as a background job (full run or one extractor)."""
+        extractor = (request.query.get("extractor") or "").strip()
+        custom_url = (request.query.get("url") or "").strip()
+        if custom_url and not extractor:
+            return web.json_response({"error": "url requires extractor"}, status=400)
+        if extractor:
+            allowed = set(self._get_available_extractors()) | set(self._get_extractor_aliases())
+            if extractor not in allowed:
+                return web.json_response({"error": f"Unknown extractor: {extractor}"}, status=400)
+            if custom_url:
+                try:
+                    parsed = urllib.parse.urlparse(custom_url)
+                    valid_url = (
+                        parsed.scheme.lower() in ("http", "https")
+                        and bool(parsed.hostname)
+                        and not any(ch.isspace() for ch in custom_url)
+                    )
+                except ValueError:
+                    valid_url = False
+                if not valid_url:
+                    return web.json_response({"error": "Invalid URL: must be http(s) with a host"}, status=400)
         if _EXTRACTOR_TEST_STATE["running"]:
             return web.json_response({"status": "running"})
-        _EXTRACTOR_TEST_STATE.update(running=True, results=None, skipped=None, error=None)
-        asyncio.create_task(self._run_extractor_test_job(dict(request.headers)))
+        _EXTRACTOR_TEST_STATE.update(
+            running=True, results=None, skipped=None, error=None,
+            target=extractor or None,
+        )
+        asyncio.create_task(self._run_extractor_test_job(
+            extractor=extractor or None, custom_url=custom_url or None
+        ))
         return web.json_response({"status": "started"})
 
     @admin_guard
     async def handle_admin_api_test_extractors_status(self, request):
         if _EXTRACTOR_TEST_STATE["running"]:
-            return web.json_response({"status": "running"})
+            return web.json_response({
+                "status": "running",
+                "target": _EXTRACTOR_TEST_STATE["target"],
+            })
         return web.json_response({
             "status": "done",
             "results": _EXTRACTOR_TEST_STATE["results"] or [],
             "skipped": _EXTRACTOR_TEST_STATE["skipped"] or [],
             "error": _EXTRACTOR_TEST_STATE["error"],
+            "target": _EXTRACTOR_TEST_STATE["target"],
         })
 
     # Extractors that launch a browser (Turnstile solver) and can exhaust the RAM
@@ -961,57 +1256,63 @@ class HLSProxyPagesMixin:
             return 2, []
         return 5, []
 
-    async def _run_extractor_test_job(self, headers):
+    async def _run_extractor_test_job(self, extractor=None, custom_url=None):
         from extractors.test_urls import REMOTE_TEST_URLS_URL
 
         try:
             urls = {}
-            try:
-                async with ClientSession(timeout=ClientTimeout(total=10)) as session:
-                    async with session.get(REMOTE_TEST_URLS_URL) as resp:
-                        if resp.status != 200:
-                            raise RuntimeError(f"gist HTTP {resp.status}")
-                        remote = await resp.json(content_type=None)
-                        if not isinstance(remote, dict):
-                            raise RuntimeError("gist JSON is not an object")
-                        urls = {
-                            k: v for k, v in remote.items()
-                            if isinstance(v, str)
-                        }
-            except Exception as e:
-                logger.warning("Test URL gist fetch failed: %s", e)
-                _EXTRACTOR_TEST_STATE["error"] = f"Could not load test URLs from gist: {e}"
-                return
+            if extractor and custom_url:
+                urls = {extractor: custom_url}
+            else:
+                try:
+                    async with ClientSession(timeout=ClientTimeout(total=10)) as session:
+                        async with session.get(REMOTE_TEST_URLS_URL) as resp:
+                            if resp.status != 200:
+                                raise RuntimeError(f"gist HTTP {resp.status}")
+                            remote = await resp.json(content_type=None)
+                            if not isinstance(remote, dict):
+                                raise RuntimeError("gist JSON is not an object")
+                            urls = {
+                                k: v for k, v in remote.items()
+                                if isinstance(v, str)
+                            }
+                except Exception as e:
+                    logger.warning("Test URL gist fetch failed: %s", e)
+                    _EXTRACTOR_TEST_STATE["error"] = f"Could not load test URLs from gist: {e}"
+                    return
 
-            configured = {k: u for k, u in urls.items() if u}
-            skipped = sorted(k for k, u in urls.items() if not u)
-            limit, low_memory_skipped = self._extractor_test_limits(configured)
-            for name in low_memory_skipped:
-                configured.pop(name, None)
-            skipped = sorted(set(skipped) | set(low_memory_skipped))
+            if extractor:
+                canonical = _get_extractor_aliases().get(extractor)
+                url = urls.get(extractor, "") or (urls.get(canonical, "") if canonical else "")
+                if not url:
+                    _EXTRACTOR_TEST_STATE["results"] = []
+                    _EXTRACTOR_TEST_STATE["skipped"] = [extractor]
+                    return
+                configured = {extractor: url}
+                skipped = []
+                limit = 1
+            else:
+                configured = {k: u for k, u in urls.items() if u}
+                skipped = sorted(k for k, u in urls.items() if not u)
+                limit, low_memory_skipped = self._extractor_test_limits(configured)
+                for name in low_memory_skipped:
+                    configured.pop(name, None)
+                skipped = sorted(set(skipped) | set(low_memory_skipped))
             results = []
             sem = asyncio.Semaphore(limit)
 
             async def _test(name, url):
                 async with sem:
                     entry = {"extractor": name, "url": url, "ok": False}
-                    try:
-                        async with self.borrow_extractor(
-                            url, headers, host=name
-                        ) as extractor:
-                            timeout = getattr(extractor, "REQUEST_TIMEOUT_TOTAL", 30)
-                            result = await asyncio.wait_for(
-                                extractor.extract(url), timeout=timeout
-                            )
-                        destination = (result or {}).get("destination_url") or ""
-                        entry["ok"] = bool(destination)
-                        entry["destination_url"] = destination
-                        if not destination:
-                            entry["error"] = "no destination_url"
-                    except asyncio.TimeoutError:
-                        entry["error"] = "timeout"
-                    except Exception as e:
-                        entry["error"] = f"{type(e).__name__}: {e}"[:300]
+                    outcome = await _probe_extractor_playback(name, url)
+                    entry["ok"] = bool(outcome.get("ok"))
+                    entry["stage"] = outcome.get("stage") or "extract"
+                    if outcome.get("destination_url"):
+                        entry["destination_url"] = outcome["destination_url"]
+                    if outcome.get("error"):
+                        entry["error"] = outcome["error"]
+                    elif not entry["ok"]:
+                        entry["error"] = "Playback failed"
                     results.append(entry)
 
             await asyncio.gather(*(_test(k, u) for k, u in configured.items()))

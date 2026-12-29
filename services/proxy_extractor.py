@@ -154,6 +154,14 @@ def _extract_backoff_active(url: str) -> bool:
     return bool(blocked_until and time.monotonic() < blocked_until)
 
 
+def _is_internal_test_request(request) -> bool:
+    """Admin extractor-test loopback probe: skip backoff/activity noise only."""
+    if request.headers.get("X-EasyProxy-Test") != "1":
+        return False
+    remote = str(getattr(request, "remote", "") or "")
+    return remote in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
 def _instance_extract_lock(extractor) -> asyncio.Lock:
     lock = getattr(extractor, "_extract_lock", None)
     if lock is None:
@@ -240,6 +248,7 @@ class HLSProxyExtractorHandlerMixin:
             logger.warning(f"⛔ Unauthorized extractor request [{req_url}]")
             return web.Response(status=401, text="Unauthorized: Invalid API Password")
 
+        internal_test = _is_internal_test_request(request)
         bypass_warp = request.query.get("warp", "").lower() == "off"
         token = BYPASS_WARP_CONTEXT.set(bypass_warp)
         
@@ -294,7 +303,7 @@ class HLSProxyExtractorHandlerMixin:
                     "available_hosts": [
                         "vavoo",
                         "vixsrc",
-                        "vixcloud (alias of vixsrc)",
+                        "vixcloud (vixsrc)",
                         "ads",
                         "sportsonline",
                         "tvizle",
@@ -304,7 +313,7 @@ class HLSProxyExtractorHandlerMixin:
                         "orion",
                         "freeshot",
                         "doodstream",
-                        "dood",
+                        "dood (doodstream)",
                         "fastream",
                         "filelions",
                         "filemoon",
@@ -313,6 +322,8 @@ class HLSProxyExtractorHandlerMixin:
                         "streamwish",
                         "streamhg",
                         "supervideo",
+                        "dlstreams",
+                        "ntv (dlstreams)",
                         "dropload",
                         "uqload",
                         "vidmoly",
@@ -321,7 +332,7 @@ class HLSProxyExtractorHandlerMixin:
                         "turbovidplay",
                         "livetv",
                         "f16px",
-                        "byse (alias of f16px)",
+                        "byse (f16px)",
                         "guardabest",
                         "mediaset",
                         "wittytv",
@@ -333,12 +344,27 @@ class HLSProxyExtractorHandlerMixin:
                         "matchora",
                         "htsport",
                         "timstreams",
+                        "bintv (timstreams)",
                         "streamfree",
                         "ppv",
-                        "ntv",
-                        "streamcorner",
+                        "sportontv (ppv)",
+                        "reedstreams (ppv)",
                         "abyss",
                         "partite",
+                        "ondemand",
+                        "embdlol",
+                        "realembeds (embdlol)",
+                        "pitsport (embdlol)",
+                        "guidetv (embdlol)",
+                        "live24 (embdlol)",
+                        "aurasports",
+                        "gurux (aurasports)",
+                        "streamultras",
+                        "futbolx",
+                        "tvnow",
+                        "iptvorg",
+                        "tvatlas (iptvorg)",
+                        "globalfreetv (iptvorg)",
                     ],
                     "examples": [
                         f"{get_public_base_url(request)}/extractor/video?d=https://vavoo.to/channel/123",
@@ -351,13 +377,22 @@ class HLSProxyExtractorHandlerMixin:
                         f"{get_public_base_url(request)}/extractor/video.m3u8?host=matchora&d=https://matchora.pro/embed/channel/692391",
                         f"{get_public_base_url(request)}/extractor/video?host=tvizle&d=https://tvizle.tr/izle/trt-1",
                         f"{get_public_base_url(request)}/extractor/video.m3u8?host=timstreams&d=https://tim-streams.com/channel/abc",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=bintv&d=https://bintv.app/watch/CHANNEL_SLUG",
                         f"{get_public_base_url(request)}/extractor/video?host=streamfree&d=https://streamfree.top/player/football/new-england-patriots-vs-detroit-lions",
                         f"{get_public_base_url(request)}/extractor/video?host=ppv&d=https://ppv.st/live/nfl-network",
-                        f"{get_public_base_url(request)}/extractor/video?host=ntv&d=https://ntv.cx/watch/raptor/ppv-31956",
-                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=streamcorner&d=https://streamcorner.foo/stream/channels/cnn",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=sportontv&d=https://sportontv.stream/new3/player.html?id=SHARE_ID",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=reedstreams&d=https://reedstreams.pk/watch/EVENT_ID",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=gurux&d=https://gurux.sportsguru.st/watch/EVENT_ID",
                         f"{get_public_base_url(request)}/extractor/video.m3u8?host=movy&d=https://www.movy.sx/movie/27205",
                         f"{get_public_base_url(request)}/extractor/video.mp4?host=abyss&d=https://abysscdn.com/?v=VIDEO_ID",
                         f"{get_public_base_url(request)}/extractor/video.m3u8?host=partite&d=https://www.partite-diretta.cc/film/tt1375666",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=ondemand&d=https://ondemand.st/channel/dazn-zona-italy",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=embdlol&d=https://embdlol.st/embed/VIDEO_ID",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=aurasports&d=https://aurasports.live/event/espn-401879190",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=streamultras&d=https://streamultrashq.com/live-tv/espnews-720p/",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=futbolx&d=https://www.futbol-x.xyz/live/EVENT_URI_NAME",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=tvnow&d=https://tvnow.st/watch/abc",
+                        f"{get_public_base_url(request)}/extractor/video.m3u8?host=iptvorg&d=https://tvatlas.app/channel/BloombergTV.us",
                         f"{get_public_base_url(request)}/extractor/video?d=BASE64_STRING",
                     ],
                 }
@@ -388,7 +423,7 @@ class HLSProxyExtractorHandlerMixin:
                 pass
 
             host_param = request.query.get("host")
-            if _extract_backoff_active(url):
+            if not internal_test and _extract_backoff_active(url):
                 wait = _EXTRACT_BACKOFF_UNTIL[url] - time.monotonic()
                 logger.warning("⏸️ Extractor backoff (%.0fs left) [%s]", wait, url)
                 _activity_backoff(
@@ -401,7 +436,7 @@ class HLSProxyExtractorHandlerMixin:
                     status=503,
                     text="Extractor temporarily unavailable (backoff)",
                 )
-            activity = _activity_start(
+            activity = None if internal_test else _activity_start(
                 url,
                 host_param or "auto",
                 _config.get_client_ip(request),
@@ -742,7 +777,8 @@ class HLSProxyExtractorHandlerMixin:
                 ),
                 stream_url[:50],
             )
-            _note_extract_success(url)
+            if not internal_test:
+                _note_extract_success(url)
             return web.json_response(response_data)
 
         except Exception as e:
@@ -787,7 +823,7 @@ class HLSProxyExtractorHandlerMixin:
                 logger.info("Extractor request cancelled (client disconnected) [%s]", error_context)
                 raise
             failed = True
-            if url:
+            if url and not internal_test:
                 _note_extract_failure(url, e)
             if isinstance(e, RateLimitError):
                 logger.warning(
@@ -839,8 +875,9 @@ class HLSProxyExtractorHandlerMixin:
                 await self._close_extractor_now(extractor)
             else:
                 self._retire_extractors([extractor])
-            _activity_finish(
-                activity,
-                "cancelled" if cancelled else ("error" if failed else "ok"),
-                error_text,
-            )
+            if not internal_test:
+                _activity_finish(
+                    activity,
+                    "cancelled" if cancelled else ("error" if failed else "ok"),
+                    error_text,
+                )
